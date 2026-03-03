@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Text to Email Extractor with Firestore</title>
+    
+    <!-- Firebase SDK (Firestore Compat version) -->
+    <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore-compat.js"></script>
+
+    <style>
+        body { font-family: Arial, sans-serif; background-color: #f4f4f9; padding: 20px; }
+        .container { max-width: 800px; margin: auto; background: white; padding: 20px; border-radius: 8px; box-shadow: 0 4px 8px rgba(0,0,0,0.1); }
+        h2, h3 { color: #333; text-align: center; }
+        
+        .upload-section { text-align: center; margin-bottom: 20px; }
+        textarea { width: 100%; height: 150px; padding: 10px; margin-bottom: 10px; border: 1px solid #ccc; border-radius: 4px; resize: vertical; font-family: Arial, sans-serif; font-size: 14px; box-sizing: border-box; }
+        button { padding: 8px 15px; border: none; border-radius: 4px; cursor: pointer; color: white; font-weight: bold; }
+        
+        .btn-extract { background-color: #4CAF50; font-size: 16px; padding: 10px 20px; width: 100%; }
+        .btn-ok { background-color: #28a745; margin-right: 5px; }
+        .btn-bad { background-color: #dc3545; }
+        .btn-copy { background-color: #007bff; width: 100%; margin-bottom: 10px; padding: 10px; font-size: 16px;}
+        button:hover { opacity: 0.8; }
+        button:disabled { background-color: #ccc; cursor: not-allowed; }
+
+        #loading { display: none; text-align: center; color: #ff9800; font-weight: bold; margin-bottom: 15px; }
+        
+        .box { border: 1px solid #ddd; padding: 15px; border-radius: 5px; margin-bottom: 20px; background: #fafafa; }
+        ul { list-style: none; padding: 0; max-height: 400px; overflow-y: auto; }
+        li { display: flex; justify-content: space-between; align-items: center; background: #fff; padding: 10px; border: 1px solid #eee; margin-bottom: 5px; border-radius: 4px; }
+        
+        .email-text { font-weight: bold; color: #333; word-break: break-all; }
+        
+        /* Pagination Styles */
+        .pagination { display: flex; justify-content: space-between; align-items: center; margin-top: 15px; }
+        .btn-page { background-color: #6c757d; padding: 8px 15px; }
+        #pageInfo { font-weight: bold; color: #555; }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <h2>Text to Email Extractor</h2>
+    
+    <!-- Text Input Section -->
+    <div class="upload-section">
+        <textarea id="textInput" placeholder="Paste your text here (e.g. a list of emails or mixed text)..."></textarea>
+        <br>
+        <button class="btn-extract" id="extractBtn">Extract & Save Emails</button>
+    </div>
+    
+    <div id="loading">Extracting & Saving to Database... Please Wait...</div>
+
+    <!-- Output 1: History (Pending Emails with OK/Bad) -->
+    <div class="box" id="historyBox">
+        <h3>History (Pending Approval)</h3>
+        <ul id="historyList">
+            <li>Loading from database...</li>
+        </ul>
+    </div>
+
+    <!-- Output 2: Approved Emails (Paginated) -->
+    <div class="box" id="approvedBox">
+        <h3>Approved Emails (50 per page)</h3>
+        <button class="btn-copy" id="copyBtn" style="display: none;">Copy Current Page</button>
+        <ul id="approvedList"></ul>
+        
+        <!-- Pagination Controls -->
+        <div class="pagination" id="paginationControls" style="display: none;">
+            <button class="btn-page" id="prevBtn">Previous</button>
+            <span id="pageInfo">Page 1 of 1</span>
+            <button class="btn-page" id="nextBtn">Next</button>
+        </div>
+    </div>
+</div>
+
+<script>
+    // ==========================================
+    // 1. FIREBASE CONFIGURATION
+    // ==========================================
+    const firebaseConfig = {
+        apiKey: "AIzaSyA3HzAAEF42fE_siFSVCHKmg2Ir0HfI66g",
+        authDomain: "p-chat-b6aae.firebaseapp.com",
+        projectId: "p-chat-b6aae",
+        storageBucket: "p-chat-b6aae.firebasestorage.app",
+        messagingSenderId: "23194469942",
+        appId: "1:23194469942:web:0f2f7774d6fbf4570bba97"
+    };
+
+    // Initialize Firebase & Firestore
+    firebase.initializeApp(firebaseConfig);
+    const db = firebase.firestore();
+
+    // ==========================================
+    // 2. DOM Elements & Variables
+    // ==========================================
+    const extractBtn = document.getElementById('extractBtn');
+    const textInput = document.getElementById('textInput');
+    const loading = document.getElementById('loading');
+    
+    const historyList = document.getElementById('historyList');
+    const approvedList = document.getElementById('approvedList');
+    const copyBtn = document.getElementById('copyBtn');
+    
+    const prevBtn = document.getElementById('prevBtn');
+    const nextBtn = document.getElementById('nextBtn');
+    const pageInfo = document.getElementById('pageInfo');
+    const paginationControls = document.getElementById('paginationControls');
+
+    let allEmailsSet = new Set(); 
+    let approvedEmailsArray = []; 
+    
+    let currentPage = 1;
+    const itemsPerPage = 50; 
+
+    // ==========================================
+    // 3. Extract Emails from Text & Auto-Save
+    // ==========================================
+    extractBtn.addEventListener('click', () => {
+        const text = textInput.value;
+        if (!text.trim()) {
+            alert('Please paste some text first!');
+            return;
+        }
+
+        loading.style.display = 'block';
+
+        // সামান্য ডিলের মাধ্যমে UI আপডেট করা হচ্ছে
+        setTimeout(() => {
+            let cleanedText = text.toLowerCase();
+            
+            // স্পেস এবং ভুল ক্যারেক্টার রিমুভ
+            cleanedText = cleanedText.replace(/\s*@\s*/g, '@'); 
+            cleanedText = cleanedText.replace(/\s*\.\s*/g, '.'); 
+            cleanedText = cleanedText.replace(/,com/g, '.com'); 
+            
+            // STRICT REGEX: @ এর আগে অন্তত ৪টি অক্ষর থাকতে হবে
+            const emailRegex = /[a-zA-Z0-9._%+-]{4,}@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
+            let foundEmails = cleanedText.match(emailRegex);
+
+            if (foundEmails) {
+                foundEmails = [...new Set(foundEmails)]; // ডুপ্লিকেট রিমুভ
+                
+                let addedCount = 0;
+                let duplicateCount = 0;
+
+                foundEmails.forEach(email => {
+                    // ইমেইলের শুরুতে বা শেষে কোনো আজেবাজে চিহ্ন থাকলে তা বাদ দেওয়া
+                    email = email.replace(/^[^a-zA-Z0-9]+|[^a-zA-Z0-9]+$/g, '');
+
+                    if (!allEmailsSet.has(email)) {
+                        db.collection("scanned_emails").add({
+                            email: email,
+                            status: 'pending', 
+                            timestamp: firebase.firestore.FieldValue.serverTimestamp()
+                        });
+                        addedCount++;
+                        allEmailsSet.add(email); 
+                    } else {
+                        duplicateCount++;
+                    }
+                });
+                
+                alert(`${addedCount} new emails saved! (${duplicateCount} duplicate emails ignored)`);
+                textInput.value = ''; // সফলভাবে সেভ হওয়ার পর ইনপুট বক্স ক্লিয়ার করা
+            } else {
+                alert('No valid emails found in the text.');
+            }
+            
+            loading.style.display = 'none';
+        }, 500);
+    });
+
+    // ==========================================
+    // 4. Realtime Listener (History & Approved)
+    // ==========================================
+    db.collection("scanned_emails")
+      .orderBy("timestamp", "desc")
+      .onSnapshot((querySnapshot) => {
+        
+        historyList.innerHTML = ''; 
+        approvedEmailsArray = [];
+        allEmailsSet.clear();
+
+        let pendingCount = 0;
+
+        querySnapshot.forEach((doc) => {
+            const data = doc.data();
+            const docId = doc.id;
+            const emailLower = data.email.toLowerCase();
+            
+            allEmailsSet.add(emailLower); 
+
+            if (data.status === 'pending') {
+                pendingCount++;
+                const li = document.createElement('li');
+                
+                const span = document.createElement('span');
+                span.className = 'email-text';
+                span.innerText = data.email;
+
+                const actionDiv = document.createElement('div');
+                
+                const okBtn = document.createElement('button');
+                okBtn.className = 'btn-ok';
+                okBtn.innerText = 'OK';
+                
+                const badBtn = document.createElement('button');
+                badBtn.className = 'btn-bad';
+                badBtn.innerText = 'Bad';
+
+                badBtn.onclick = () => {
+                    db.collection("scanned_emails").doc(docId).delete();
+                };
+
+                okBtn.onclick = () => {
+                    db.collection("scanned_emails").doc(docId).update({
+                        status: 'approved'
+                    });
+                };
+
+                actionDiv.appendChild(okBtn);
+                actionDiv.appendChild(badBtn);
+                li.appendChild(span);
+                li.appendChild(actionDiv);
+                historyList.appendChild(li);
+
+            } else if (data.status === 'approved') {
+                approvedEmailsArray.push(data.email);
+            }
+        });
+
+        if (pendingCount === 0) {
+            historyList.innerHTML = '<li>No pending emails. Paste text to add more.</li>';
+        }
+
+        renderApprovedPage();
+    });
+
+    // ==========================================
+    // 5. Pagination Logic for Approved Emails
+    // ==========================================
+    function renderApprovedPage() {
+        approvedList.innerHTML = '';
+        
+        const totalItems = approvedEmailsArray.length;
+        const totalPages = Math.ceil(totalItems / itemsPerPage) || 1;
+
+        if (currentPage > totalPages) currentPage = totalPages;
+        if (currentPage < 1) currentPage = 1;
+
+        if (totalItems === 0) {
+            approvedList.innerHTML = '<li>No approved emails yet.</li>';
+            copyBtn.style.display = 'none';
+            paginationControls.style.display = 'none';
+            return;
+        }
+
+        copyBtn.style.display = 'block';
+        paginationControls.style.display = 'flex';
+
+        const startIndex = (currentPage - 1) * itemsPerPage;
+        const endIndex = startIndex + itemsPerPage;
+        const pageItems = approvedEmailsArray.slice(startIndex, endIndex);
+
+        pageItems.forEach(email => {
+            const li = document.createElement('li');
+            li.className = 'email-text';
+            li.innerText = email;
+            approvedList.appendChild(li);
+        });
+
+        pageInfo.innerText = `Page ${currentPage} of ${totalPages} (Total: ${totalItems})`;
+
+        prevBtn.disabled = currentPage === 1;
+        nextBtn.disabled = currentPage === totalPages;
+    }
+
+    prevBtn.addEventListener('click', () => {
+        if (currentPage > 1) {
+            currentPage--;
+            renderApprovedPage();
+        }
+    });
+
+    nextBtn.addEventListener('click', () => {
+        const totalPages = Math.ceil(approvedEmailsArray.length / itemsPerPage);
+        if (currentPage < totalPages) {
+            currentPage++;
+            renderApprovedPage();
+        }
+    });
+
+    // ==========================================
+    // 6. Copy Current Page Logic
+    // ==========================================
+    copyBtn.addEventListener('click', () => {
+        const startIndex = (currentPage - 1) * itemsPerPage;
+        const endIndex = startIndex + itemsPerPage;
+        const pageItems = approvedEmailsArray.slice(startIndex, endIndex);
+
+        if (pageItems.length === 0) return;
+
+        const allEmailsText = pageItems.join('\n');
+        navigator.clipboard.writeText(allEmailsText).then(() => {
+            alert(`Copied ${pageItems.length} emails from Page ${currentPage}!`);
+        });
+    });
+
+</script>
+</body>
+</html>
